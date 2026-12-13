@@ -217,6 +217,39 @@ app.get("/menuitems/featured", async (req, res) => {
   res.send(result);
 });
 
+// http://localhost:5000/menuitems/categories - distinct categories of live
+// (admin-approved) menu items with counts, for the homepage Categories
+// section. Registered before /menuitems/:id so "categories" is not parsed
+// as an item id.
+app.get("/menuitems/categories", async (req, res) => {
+  const rows = await menuitemCollection
+    .aggregate([
+      {
+        $match: {
+          status: { $not: { $regex: "^(pending|rejected)$", $options: "i" } },
+          category: { $exists: true, $ne: null, $ne: "" },
+        },
+      },
+      { $group: { _id: "$category", count: { $sum: 1 } } },
+    ])
+    .toArray();
+
+  const order = ["Classic", "Vegetarian", "Meat Lovers", "Gourmet", "Sides", "Desserts"];
+  const rank = (category) => {
+    const index = order.findIndex(
+      (known) => known.toLowerCase() === String(category).trim().toLowerCase()
+    );
+    return index === -1 ? order.length : index;
+  };
+
+  const categories = rows
+    .map((row) => ({ category: String(row._id).trim(), count: row.count }))
+    .filter((entry) => entry.category)
+    .sort((a, b) => rank(a.category) - rank(b.category) || a.category.localeCompare(b.category));
+
+  res.send(categories);
+});
+
 // http://localhost:5000/menuitems/:id
 app.get("/menuitems/:id", async (req, res) => {
   const { id } = req.params;
