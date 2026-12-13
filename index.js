@@ -196,6 +196,27 @@ app.get(
   }
 );
 
+// http://localhost:5000/menuitems/featured - homepage showcase: the first
+// four admin-approved, available pizzas. Registered before /menuitems/:id
+// so "featured" is not parsed as an item id.
+const FEATURED_PIZZA_CATEGORIES = ["Classic", "Vegetarian", "Meat Lovers", "Gourmet"];
+
+app.get("/menuitems/featured", async (req, res) => {
+  const result = await menuitemCollection
+    .find({
+      status: { $not: { $regex: "^(pending|rejected)$", $options: "i" } },
+      available: { $ne: false },
+      $or: [
+        { category: { $in: FEATURED_PIZZA_CATEGORIES } },
+        { category: { $regex: "pizza", $options: "i" } },
+      ],
+    })
+    .limit(4)
+    .toArray();
+
+  res.send(result);
+});
+
 // http://localhost:5000/menuitems/:id
 app.get("/menuitems/:id", async (req, res) => {
   const { id } = req.params;
