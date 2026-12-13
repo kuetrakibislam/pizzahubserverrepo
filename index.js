@@ -147,6 +147,9 @@ app.post(
       // Ownership comes from the verified token, never from the request body.
       vendorId:
         req.user.role === "vendor" ? new ObjectId(req.user.id) : null,
+      // Vendor submissions wait for an admin decision; admin-created items go
+      // live immediately.
+      status: req.user.role === "vendor" ? "pending" : "approved",
       createdAt: new Date(),
     };
 
@@ -156,9 +159,14 @@ app.post(
   }
 );
 
-// http://localhost:5000/menuitems
+// http://localhost:5000/menuitems - the public menu.
+// Only approved dishes go live: vendors publish items as "pending" until an
+// admin reviews them (see PATCH /api/menuitems/:id/status). Legacy rows without
+// a status field are treated as approved.
 app.get("/menuitems", async (req, res) => {
-  const result = await menuitemCollection.find().toArray();
+  const result = await menuitemCollection
+    .find({ status: { $not: { $regex: "^(pending|rejected)$", $options: "i" } } })
+    .toArray();
   res.send(result);
 });
 
@@ -426,6 +434,295 @@ app.delete(
     await menuitemCollection.deleteOne({ _id: new ObjectId(id) });
 
     res.json({ message: "Menu item deleted" });
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Admin menu review
+// ---------------------------------------------------------------------------
+
+const menuReviewSchema = z.object({
+  status: z.enum(["approved", "rejected"], {
+    message: "Status must be approved or rejected",
+  }),
+});
+
+/**
+ * Partial edit used by the admin review table. Only the supplied fields are
+ * written, so imagery, tags and availability the admin did not touch survive.
+ */
+const adminMenuEditSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(1, "Item name is required")
+      .max(120, "Item name is too long")
+      .optional(),
+    category: z
+      .string()
+      .trim()
+      .min(1, "Category is required")
+      .max(60, "Category is too long")
+      .optional(),
+    price: z
+      .number()
+      .gt(0, "Price must be greater than 0")
+      .max(100000, "Price is too high")
+      .optional(),
+    originalPrice: z
+      .number()
+      .gt(0, "Original price must be greater than 0")
+      .max(100000, "Original price is too high")
+      .nullable()
+      .optional(),
+    description: z
+      .string()
+      .trim()
+      .max(1000, "Description is too long")
+      .nullable()
+      .optional(),
+    prepTime: z
+      .string()
+      .trim()
+      .max(60, "Preparation time is too long")
+      .nullable()
+      .optional(),
+    available: z.boolean().optional(),
+    vegetarian: z.boolean().optional(),
+  })
+  .refine(
+    (value) => Object.values(value).some((entry) => entry !== undefined),
+    { message: "Nothing to update" }
+  );
+
+/**
+ * GET /api/menuitems - admin review queue. Every dish from every vendor with
+ * the vendor's display name attached and pending rows first. Image data is
+ * never selected: it can be megabytes of base64 and the table does not use it.
+ */
+app.get("/api/menuitems", verifyJWT, requireRole("admin"), async (req, res) => {
+  const items = await menuitemCollection
+    .aggregate([
+      {
+        $lookup: {
+          from: "user",
+          localField: "vendorId",
+          foreignField: "_id",
+          as: "vendor",
+        },
+      },
+      { $unwind: { path: "$vendor", preserveNullAndEmptyArrays: true } },
+      { $addFields: { reviewStatus: { $toLower: { $ifNull: ["$status", "approved"] } } } },
+      {
+        $addFields: {
+          reviewRank: {
+            $switch: {
+              branches: [
+                { case: { $eq: ["$reviewStatus", "pending"] }, then: 0 },
+                { case: { $eq: ["$reviewStatus", "rejected"] }, then: 2 },
+              ],
+              default: 1,
+            },
+          },
+        },
+      },
+      { $sort: { reviewRank: 1, createdAt: -1, name: 1 } },
+      {
+        $project: {
+          _id: 0,
+          id: { $toString: "$_id" },
+          name: { $ifNull: ["$name", null] },
+          category: { $ifNull: ["$category", null] },
+          price: { $ifNull: ["$price", null] },
+          originalPrice: { $ifNull: ["$originalPrice", null] },
+          description: { $ifNull: ["$description", null] },
+          prepTime: { $ifNull: ["$prepTime", null] },
+          available: { $ifNull: ["$available", true] },
+          vegetarian: { $ifNull: ["$vegetarian", false] },
+          status: { $ifNull: ["$status", "approved"] },
+          vendorId: {
+            $cond: [
+              { $ifNull: ["$vendorId", false] },
+              { $toString: "$vendorId" },
+              null,
+            ],
+          },
+          vendorName: {
+            $ifNull: ["$vendor.businessName", { $ifNull: ["$vendor.name", null] }],
+          },
+          createdAt: 1,
+          updatedAt: 1,
+          reviewedAt: 1,
+        },
+      },
+    ])
+    .toArray();
+
+  res.json(items);
+});
+
+/**
+ * PATCH /api/menuitems/:id/status - approve or reject a dish. Admin only: a
+ * vendor can never publish its own item.
+ */
+app.patch(
+  "/api/menuitems/:id/status",
+  verifyJWT,
+  requireRole("admin"),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ message: "Invalid menu item id", code: "INVALID_ID" });
+    }
+
+    const parsed = menuReviewSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: parsed.error.issues[0]?.message ?? "Invalid review status",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    const targetId = new ObjectId(id);
+    const item = await menuitemCollection.findOne(
+      { _id: targetId },
+      { projection: { name: 1 } }
+    );
+
+    if (!item) {
+      return res
+        .status(404)
+        .json({ message: "Menu item not found", code: "NOT_FOUND" });
+    }
+
+    const reviewedAt = new Date();
+
+    await menuitemCollection.updateOne(
+      { _id: targetId },
+      {
+        $set: {
+          status: parsed.data.status,
+          reviewedAt,
+          reviewedBy: new ObjectId(req.user.id),
+          updatedAt: reviewedAt,
+        },
+      }
+    );
+
+    res.json({
+      message:
+        parsed.data.status === "approved"
+          ? "Menu item approved"
+          : "Menu item rejected",
+      item: {
+        id,
+        name: item.name ?? null,
+        status: parsed.data.status,
+        reviewedAt,
+      },
+    });
+  }
+);
+
+/**
+ * PATCH /api/menuitems/:id/details - admin edit of the fields customers see.
+ * Partial update: omitted keys keep their stored value.
+ */
+app.patch(
+  "/api/menuitems/:id/details",
+  verifyJWT,
+  requireRole("admin"),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ message: "Invalid menu item id", code: "INVALID_ID" });
+    }
+
+    const parsed = adminMenuEditSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({
+        message:
+          parsed.error.issues[0]?.message ?? "Invalid menu item details",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    const data = parsed.data;
+    const targetId = new ObjectId(id);
+    const item = await menuitemCollection.findOne({ _id: targetId });
+
+    if (!item) {
+      return res
+        .status(404)
+        .json({ message: "Menu item not found", code: "NOT_FOUND" });
+    }
+
+    const nextPrice = data.price ?? item.price ?? 0;
+    const nextOriginalPrice =
+      data.originalPrice === undefined
+        ? (item.originalPrice ?? null)
+        : data.originalPrice;
+
+    if (nextOriginalPrice != null && nextOriginalPrice <= nextPrice) {
+      return res.status(400).json({
+        message: "Original price must be higher than the price",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    const changes = { updatedAt: new Date() };
+
+    if (data.name !== undefined) changes.name = data.name;
+    if (data.category !== undefined) changes.category = data.category;
+    if (data.price !== undefined) changes.price = data.price;
+    if (data.originalPrice !== undefined) {
+      changes.originalPrice = data.originalPrice ?? null;
+    }
+    if (data.description !== undefined) {
+      changes.description = data.description || null;
+    }
+    if (data.prepTime !== undefined) {
+      changes.prepTime = data.prepTime || null;
+    }
+    if (data.available !== undefined) changes.available = data.available;
+    if (data.vegetarian !== undefined) changes.vegetarian = data.vegetarian;
+
+    await menuitemCollection.updateOne({ _id: targetId }, { $set: changes });
+
+    res.json({
+      message: "Menu item updated",
+      item: {
+        id,
+        name: changes.name ?? item.name ?? null,
+        category: changes.category ?? item.category ?? null,
+        price: changes.price ?? item.price ?? null,
+        originalPrice:
+          changes.originalPrice === undefined
+            ? (item.originalPrice ?? null)
+            : changes.originalPrice,
+        description:
+          changes.description === undefined
+            ? (item.description ?? null)
+            : changes.description,
+        prepTime:
+          changes.prepTime === undefined
+            ? (item.prepTime ?? null)
+            : changes.prepTime,
+        available: changes.available ?? item.available ?? true,
+        vegetarian: changes.vegetarian ?? item.vegetarian ?? false,
+        status: item.status ?? "approved",
+        updatedAt: changes.updatedAt,
+      },
+    });
   }
 );
 
