@@ -17,14 +17,22 @@ const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
 
 // Configure CORS. The Authorization header must be allowed so the client can
 // send the Better Auth JWT.
-app.use(
-  cors({
-    origin: allowedOrigins,
-    credentials: true,
-    allowedHeaders: ["Content-Type", "Authorization"],
-    methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-  })
-);
+app.use((req, res, next) => {
+  console.log("================================");
+  console.log("Method:", req.method);
+  console.log("URL:", req.url);
+  console.log("Origin:", req.headers.origin);
+  console.log("================================");
+
+  next();
+});
+
+app.use(cors({
+  origin: allowedOrigins,
+  credentials: true,
+  methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+}));
 
 app.use(express.json());
 
@@ -67,19 +75,116 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
-// Add menu item
-app.post("/add-menuitem", async (req, res) => {
-  const data = req.body;
-
-  const result = await menuitemCollection.insertOne(data);
-  res.send({ result });
+const menuItemBodySchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1, "Item name is required")
+    .max(120, "Item name is too long"),
+  category: z
+    .string()
+    .trim()
+    .min(1, "Category is required")
+    .max(60, "Category is too long"),
+  price: z
+    .number()
+    .gt(0, "Price must be greater than 0")
+    .max(100000, "Price is too high"),
+  originalPrice: z
+    .number()
+    .gt(0, "Original price must be greater than 0")
+    .max(100000, "Original price is too high")
+    .nullable()
+    .optional(),
+  description: z.string().trim().max(1000).nullable().optional(),
+  imageUrl: z.string().trim().max(2000).nullable().optional(),
+  imageFileName: z.string().trim().max(255).nullable().optional(),
+  prepTime: z.string().trim().max(60).nullable().optional(),
+  available: z.boolean(),
+  vegetarian: z.boolean(),
+  tags: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
 });
+
+// Add menu item (vendor owner or admin).
+app.post(
+  "/add-menuitem",
+  verifyJWT,
+  requireRole("vendor", "admin"),
+  async (req, res) => {
+    const parsed = menuItemBodySchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({
+        message:
+          parsed.error.issues[0]?.message ?? "Invalid menu item details",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    const data = parsed.data;
+
+    if (data.originalPrice != null && data.originalPrice <= data.price) {
+      return res.status(400).json({
+        message: "Original price must be higher than the price",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    const menuItem = {
+      name: data.name,
+      category: data.category,
+      price: data.price,
+      originalPrice: data.originalPrice ?? null,
+      description: data.description || null,
+      imageUrl: data.imageUrl || null,
+      imageFileName: data.imageFileName || null,
+      prepTime: data.prepTime || null,
+      available: data.available,
+      vegetarian: data.vegetarian,
+      tags: data.tags,
+      // Ownership comes from the verified token, never from the request body.
+      vendorId:
+        req.user.role === "vendor" ? new ObjectId(req.user.id) : null,
+      createdAt: new Date(),
+    };
+
+    const result = await menuitemCollection.insertOne(menuItem);
+
+    res.status(201).send({ result, item: { ...menuItem, _id: result.insertedId } });
+  }
+);
 
 // http://localhost:5000/menuitems
 app.get("/menuitems", async (req, res) => {
   const result = await menuitemCollection.find().toArray();
   res.send(result);
 });
+
+// The signed-in vendor's own menu items (JWT; admins see all).
+// Registered before /menuitems/:id so "mine" is not parsed as an item id.
+app.get(
+  "/menuitems/mine",
+  verifyJWT,
+  requireRole("vendor", "admin"),
+  async (req, res) => {
+    const filter =
+      req.user.role === "admin"
+        ? {}
+        : {
+            $or: [
+              { vendorId: { $in: [new ObjectId(req.user.id), req.user.id] } },
+              { vendorId: null },
+            ],
+          };
+
+    const result = await menuitemCollection
+      .find(filter)
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.send(result);
+  }
+);
 
 // http://localhost:5000/menuitems/:id
 app.get("/menuitems/:id", async (req, res) => {
@@ -101,6 +206,226 @@ app.get("/menuitems/:id", async (req, res) => {
 
   res.send(result);
 });
+
+// Single item for the vendor update page: JWT + owner-or-admin only.
+app.get(
+  "/menuitems/:id/edit",
+  verifyJWT,
+  requireRole("vendor", "admin"),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ message: "Invalid menu item id", code: "INVALID_ID" });
+    }
+
+    const item = await menuitemCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!item) {
+      return res
+        .status(404)
+        .json({ message: "Menu item not found", code: "NOT_FOUND" });
+    }
+
+    if (!canManageMenuItem(req.user, item)) {
+      return forbidden(res);
+    }
+
+    res.send(item);
+  }
+);
+
+const availabilityBodySchema = z.object({
+  available: z.boolean({ message: "Available must be true or false" }),
+});
+
+/**
+ * Vendors may only manage their own dishes; admins may manage any item.
+ * Legacy items created before vendor ownership was recorded have no
+ * vendorId: any vendor can see/manage them, and the first vendor to save an
+ * edit claims ownership (see PUT /menuitems/:id).
+ */
+function canManageMenuItem(user, item) {
+  if (user.role === "admin") return true;
+  if (!item.vendorId) return true;
+  return String(item.vendorId) === user.id;
+}
+
+function forbidden(res) {
+  return res.status(403).json({
+    message: "You can only manage your own menu items",
+    code: "FORBIDDEN",
+  });
+}
+
+// Toggle availability for a menu item (vendor owner or admin).
+app.patch(
+  "/menuitems/:id",
+  verifyJWT,
+  requireRole("vendor", "admin"),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ message: "Invalid menu item id", code: "INVALID_ID" });
+    }
+
+    const parsed = availabilityBodySchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({
+        message:
+          parsed.error.issues[0]?.message ?? "Invalid availability value",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    const item = await menuitemCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!item) {
+      return res
+        .status(404)
+        .json({ message: "Menu item not found", code: "NOT_FOUND" });
+    }
+
+    if (!canManageMenuItem(req.user, item)) {
+      return forbidden(res);
+    }
+
+    await menuitemCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { available: parsed.data.available, updatedAt: new Date() } }
+    );
+
+    res.json({
+      message: parsed.data.available
+        ? "Menu item is now available"
+        : "Menu item is now unavailable",
+      item: { id, available: parsed.data.available },
+    });
+  }
+);
+
+// Replace all editable menu item fields (vendor owner or admin).
+app.put(
+  "/menuitems/:id",
+  verifyJWT,
+  requireRole("vendor", "admin"),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ message: "Invalid menu item id", code: "INVALID_ID" });
+    }
+
+    const parsed = menuItemBodySchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({
+        message:
+          parsed.error.issues[0]?.message ?? "Invalid menu item details",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    const data = parsed.data;
+
+    if (data.originalPrice != null && data.originalPrice <= data.price) {
+      return res.status(400).json({
+        message: "Original price must be higher than the price",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    const item = await menuitemCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!item) {
+      return res
+        .status(404)
+        .json({ message: "Menu item not found", code: "NOT_FOUND" });
+    }
+
+    if (!canManageMenuItem(req.user, item)) {
+      return forbidden(res);
+    }
+
+    await menuitemCollection.updateOne(
+      { _id: new ObjectId(id) },
+      {
+        $set: {
+          name: data.name,
+          category: data.category,
+          price: data.price,
+          originalPrice: data.originalPrice ?? null,
+          description: data.description || null,
+          imageUrl: data.imageUrl || null,
+          imageFileName: data.imageFileName || null,
+          prepTime: data.prepTime || null,
+          available: data.available,
+          vegetarian: data.vegetarian,
+          tags: data.tags,
+          // A vendor saving a legacy ownerless item claims ownership of it.
+          ...(req.user.role === "vendor" && !item.vendorId
+            ? { vendorId: new ObjectId(req.user.id) }
+            : {}),
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    const updated = await menuitemCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    res.json({ message: "Menu item updated", item: updated });
+  }
+);
+
+// Delete a menu item (vendor owner or admin).
+app.delete(
+  "/menuitems/:id",
+  verifyJWT,
+  requireRole("vendor", "admin"),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ message: "Invalid menu item id", code: "INVALID_ID" });
+    }
+
+    const item = await menuitemCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!item) {
+      return res
+        .status(404)
+        .json({ message: "Menu item not found", code: "NOT_FOUND" });
+    }
+
+    if (!canManageMenuItem(req.user, item)) {
+      return forbidden(res);
+    }
+
+    await menuitemCollection.deleteOne({ _id: new ObjectId(id) });
+
+    res.json({ message: "Menu item deleted" });
+  }
+);
 
 // Sanitized current user, useful for checking the JWT flow end to end.
 app.get("/api/me", verifyJWT, (req, res) => {
@@ -244,6 +569,362 @@ app.post(
   }
 );
 
+// ---------------------------------------------------------------------------
+// Vendor order queue
+// ---------------------------------------------------------------------------
+
+const orderDecisionSchema = z.object({
+  status: z.enum(["accepted", "rejected"], {
+    message: "Status must be accepted or rejected",
+  }),
+});
+
+/**
+ * Vendors may only decide their own orders. Legacy orders (placed before item
+ * ownership was recorded) carry no vendorId: like the menu endpoints, they
+ * stay visible to every vendor while their item has no owner, and follow the
+ * item once a vendor claims it through an edit.
+ */
+function canManageOrder(user, order, item) {
+  if (order.vendorId) return String(order.vendorId) === user.id;
+  if (item?.vendorId) return String(item.vendorId) === user.id;
+  return true;
+}
+
+/**
+ * GET /api/orders/vendor - the signed-in vendor's orders with the customer
+ * and dish attached. Pending orders come first so the queue is actionable.
+ */
+app.get(
+  "/api/orders/vendor",
+  verifyJWT,
+  requireRole("vendor"),
+  async (req, res) => {
+    const vendorId = new ObjectId(req.user.id);
+
+    const result = await orderCollection
+      .aggregate([
+        {
+          $lookup: {
+            from: "menuitems",
+            localField: "itemId",
+            foreignField: "_id",
+            as: "item",
+          },
+        },
+        { $unwind: { path: "$item", preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: "user",
+            localField: "customerId",
+            foreignField: "_id",
+            as: "customer",
+          },
+        },
+        { $unwind: { path: "$customer", preserveNullAndEmptyArrays: true } },
+        {
+          $match: {
+            $or: [
+              { vendorId: { $in: [vendorId, req.user.id] } },
+              {
+                vendorId: null,
+                $or: [
+                  { "item.vendorId": null },
+                  { "item.vendorId": { $in: [vendorId, req.user.id] } },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          $addFields: {
+            statusRank: {
+              $switch: {
+                branches: [
+                  {
+                    case: {
+                      $eq: [{ $ifNull: ["$status", "pending"] }, "pending"],
+                    },
+                    then: 0,
+                  },
+                  {
+                    case: {
+                      $eq: [{ $ifNull: ["$status", "pending"] }, "accepted"],
+                    },
+                    then: 1,
+                  },
+                ],
+                default: 2,
+              },
+            },
+          },
+        },
+        { $sort: { statusRank: 1, createdAt: -1 } },
+        {
+          $project: {
+            _id: 0,
+            id: { $toString: "$_id" },
+            itemId: { $toString: "$itemId" },
+            itemName: { $ifNull: ["$item.name", null] },
+            customerName: { $ifNull: ["$customer.name", null] },
+            customerEmail: { $ifNull: ["$customer.email", null] },
+            deliveryDate: { $ifNull: ["$deliveryDate", null] },
+            deliveryAddress: { $ifNull: ["$deliveryAddress", null] },
+            message: { $ifNull: ["$message", null] },
+            status: { $ifNull: ["$status", "pending"] },
+            createdAt: 1,
+            decidedAt: 1,
+          },
+        },
+      ])
+      .toArray();
+
+    res.json(result);
+  }
+);
+
+/**
+ * PATCH /api/orders/:id/status - accept or reject a pending order.
+ * Only the owning vendor may decide, and only while it is still pending.
+ */
+app.patch(
+  "/api/orders/:id/status",
+  verifyJWT,
+  requireRole("vendor"),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ message: "Invalid order id", code: "INVALID_ID" });
+    }
+
+    const parsed = orderDecisionSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: parsed.error.issues[0]?.message ?? "Invalid order status",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    const order = await orderCollection.findOne({ _id: new ObjectId(id) });
+
+    if (!order) {
+      return res
+        .status(404)
+        .json({ message: "Order not found", code: "NOT_FOUND" });
+    }
+
+    const item = order.itemId
+      ? await menuitemCollection.findOne({ _id: order.itemId })
+      : null;
+
+    if (!canManageOrder(req.user, order, item)) {
+      return res.status(403).json({
+        message: "You can only manage orders for your own menu items",
+        code: "FORBIDDEN",
+      });
+    }
+
+    const decidedAt = new Date();
+
+    // The filter makes the pending -> decided transition atomic, so a second
+    // click or a stale tab cannot overwrite an order another tab decided.
+    const result = await orderCollection.updateOne(
+      {
+        _id: order._id,
+        $or: [
+          { status: "pending" },
+          { status: { $exists: false } },
+          { status: null },
+        ],
+      },
+      {
+        $set: {
+          status: parsed.data.status,
+          decidedAt,
+          decidedBy: new ObjectId(req.user.id),
+          updatedAt: decidedAt,
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(409).json({
+        message: "This order is no longer pending",
+        code: "ORDER_ALREADY_DECIDED",
+      });
+    }
+
+    res.json({
+      message:
+        parsed.data.status === "accepted"
+          ? "Order accepted"
+          : "Order rejected",
+      order: { id, status: parsed.data.status, decidedAt },
+    });
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Customer order history
+// ---------------------------------------------------------------------------
+
+/**
+ * GET /api/orders/mine - the signed-in customer's orders (newest first) with
+ * the dish and vendor attached. Legacy orders may have no `vendorId`: the
+ * vendor name then follows the dish's owner.
+ */
+app.get(
+  "/api/orders/mine",
+  verifyJWT,
+  requireRole("customer"),
+  async (req, res) => {
+    const customerId = new ObjectId(req.user.id);
+
+    const result = await orderCollection
+      .aggregate([
+        {
+          $match: {
+            customerId: { $in: [customerId, req.user.id] },
+          },
+        },
+        {
+          $lookup: {
+            from: "menuitems",
+            localField: "itemId",
+            foreignField: "_id",
+            as: "item",
+          },
+        },
+        { $unwind: { path: "$item", preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: "user",
+            let: { vendor: { $ifNull: ["$item.vendorId", "$vendorId"] } },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $or: [
+                      { $eq: ["$_id", "$$vendor"] },
+                      { $eq: [{ $toString: "$_id" }, "$$vendor"] },
+                    ],
+                  },
+                },
+              },
+              { $project: { name: 1, businessName: 1 } },
+            ],
+            as: "vendor",
+          },
+        },
+        { $unwind: { path: "$vendor", preserveNullAndEmptyArrays: true } },
+        { $sort: { createdAt: -1, _id: -1 } },
+        {
+          $project: {
+            _id: 0,
+            id: { $toString: "$_id" },
+            itemId: { $toString: "$itemId" },
+            itemName: { $ifNull: ["$item.name", null] },
+            itemCategory: { $ifNull: ["$item.category", "Menu"] },
+            itemImageUrl: { $ifNull: ["$item.imageUrl", null] },
+            itemPrice: { $ifNull: ["$item.price", null] },
+            vendorName: {
+              $ifNull: ["$vendor.businessName", "$vendor.name"],
+            },
+            deliveryDate: { $ifNull: ["$deliveryDate", null] },
+            deliveryAddress: { $ifNull: ["$deliveryAddress", null] },
+            message: { $ifNull: ["$message", null] },
+            status: { $ifNull: ["$status", "pending"] },
+            createdAt: 1,
+            decidedAt: 1,
+            cancelledAt: 1,
+          },
+        },
+      ])
+      .toArray();
+
+    res.json(result);
+  }
+);
+
+/**
+ * PATCH /api/orders/:id/cancel - a customer can cancel their own order only
+ * while it is still pending. Once a vendor accepts it, it can no longer be
+ * cancelled (the atomic filter below is the source of truth, not the UI).
+ */
+app.patch(
+  "/api/orders/:id/cancel",
+  verifyJWT,
+  requireRole("customer"),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ message: "Invalid order id", code: "INVALID_ID" });
+    }
+
+    const order = await orderCollection.findOne({ _id: new ObjectId(id) });
+
+    if (!order) {
+      return res
+        .status(404)
+        .json({ message: "Order not found", code: "NOT_FOUND" });
+    }
+
+    if (String(order.customerId) !== req.user.id) {
+      return res.status(403).json({
+        message: "You can only cancel your own orders",
+        code: "FORBIDDEN",
+      });
+    }
+
+    const cancelledAt = new Date();
+
+    const result = await orderCollection.updateOne(
+      {
+        _id: order._id,
+        $or: [
+          { status: "pending" },
+          { status: { $exists: false } },
+          { status: null },
+        ],
+      },
+      {
+        $set: {
+          status: "cancelled",
+          cancelledAt,
+          updatedAt: cancelledAt,
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      // Re-read so the message reflects the decision that beat this request.
+      const latest = await orderCollection.findOne({ _id: order._id });
+      const status = String(latest?.status ?? "pending").toLowerCase();
+
+      return res.status(409).json({
+        message:
+          status === "accepted"
+            ? "This order was accepted by the vendor and can no longer be cancelled"
+            : "This order can no longer be cancelled",
+        code: "ORDER_NOT_CANCELLABLE",
+      });
+    }
+
+    res.json({
+      message: "Order cancelled",
+      order: { id, status: "cancelled", cancelledAt },
+    });
+  }
+);
+
+
 // JSON 404 for unknown API routes so the client can parse failures.
 app.use("/api", (req, res) => {
   res.status(404).json({ message: "Route not found", code: "NOT_FOUND" });
@@ -259,3 +940,7 @@ app.use((err, req, res, next) => {
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`);
 });
+
+
+console.log("CLIENT_URL:", process.env.CLIENT_URL);
+console.log("Allowed Origins:", allowedOrigins);
