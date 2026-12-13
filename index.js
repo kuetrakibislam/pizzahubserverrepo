@@ -52,6 +52,8 @@ const connectedClient = await connectToMongoDB();
 const db = connectedClient.db("pizzahubdb");
 const menuitemCollection = db.collection("menuitems");
 const orderCollection = db.collection("orders");
+const userCollection = db.collection("user");
+const sessionCollection = db.collection("session");
 
 const authBaseUrl = (process.env.BETTER_AUTH_URL || "http://localhost:3000").replace(
   /\/$/,
@@ -920,6 +922,214 @@ app.patch(
     res.json({
       message: "Order cancelled",
       order: { id, status: "cancelled", cancelledAt },
+    });
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Admin user management
+// ---------------------------------------------------------------------------
+
+const userBlockSchema = z.object({
+  blocked: z.boolean({ message: "Blocked must be true or false" }),
+});
+
+const userRoleSchema = z.object({
+  role: z.enum(["customer", "vendor", "admin"], {
+    message: "Role must be customer, vendor or admin",
+  }),
+});
+
+const MANAGED_ROLES = ["customer", "vendor", "admin"];
+
+function normalizeRole(value) {
+  return MANAGED_ROLES.includes(value) ? value : "customer";
+}
+
+/**
+ * GET /api/users - admin-only directory for Manage Users. Supports a
+ * name/email search (`q`) and a role filter (`role`). Profile images are never
+ * selected: they can be megabytes of base64 and are useless in a table.
+ */
+app.get("/api/users", verifyJWT, requireRole("admin"), async (req, res) => {
+  const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  const role =
+    typeof req.query.role === "string"
+      ? req.query.role.trim().toLowerCase()
+      : "";
+
+  const filter = {};
+
+  if (role && role !== "all") {
+    if (!MANAGED_ROLES.includes(role)) {
+      return res.status(400).json({
+        message: "Role filter must be customer, vendor or admin",
+        code: "VALIDATION_ERROR",
+      });
+    }
+    filter.role = role;
+  }
+
+  if (query) {
+    const escaped = query
+      .slice(0, 120)
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    filter.$or = [
+      { name: { $regex: escaped, $options: "i" } },
+      { email: { $regex: escaped, $options: "i" } },
+    ];
+  }
+
+  const users = await userCollection
+    .find(filter, {
+      projection: {
+        name: 1,
+        email: 1,
+        role: 1,
+        isBlocked: 1,
+        createdAt: 1,
+      },
+    })
+    .sort({ name: 1, _id: 1 })
+    .limit(200)
+    .toArray();
+
+  res.json(
+    users.map((user) => ({
+      id: String(user._id),
+      name: user.name ?? null,
+      email: user.email ?? null,
+      role: normalizeRole(user.role),
+      isBlocked: user.isBlocked === true,
+      isSelf: String(user._id) === req.user.id,
+    }))
+  );
+});
+
+/**
+ * PATCH /api/users/:id/block - block or unblock an account. Blocking also
+ * revokes the target's sessions, and Better Auth refuses to create new ones
+ * while `isBlocked` is true (see src/lib/auth.ts), so the lockout is real.
+ * Admins cannot block themselves.
+ */
+app.patch(
+  "/api/users/:id/block",
+  verifyJWT,
+  requireRole("admin"),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ message: "Invalid user id", code: "INVALID_ID" });
+    }
+
+    const parsed = userBlockSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: parsed.error.issues[0]?.message ?? "Invalid block state",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    if (id === req.user.id) {
+      return res.status(409).json({
+        message: "You cannot block your own account",
+        code: "CANNOT_BLOCK_SELF",
+      });
+    }
+
+    const targetId = new ObjectId(id);
+    const user = await userCollection.findOne(
+      { _id: targetId },
+      { projection: { name: 1, email: 1 } }
+    );
+
+    if (!user) {
+      return res
+        .status(404)
+        .json({ message: "User not found", code: "NOT_FOUND" });
+    }
+
+    const blocked = parsed.data.blocked;
+
+    await userCollection.updateOne(
+      { _id: targetId },
+      { $set: { isBlocked: blocked, updatedAt: new Date() } }
+    );
+
+    let revokedSessions = 0;
+
+    if (blocked) {
+      // Session documents store userId as an ObjectId, but match strings too
+      // so rows written by other tooling still get revoked.
+      const result = await sessionCollection.deleteMany({
+        userId: { $in: [targetId, id] },
+      });
+      revokedSessions = result.deletedCount ?? 0;
+    }
+
+    res.json({
+      message: blocked ? "User blocked" : "User unblocked",
+      user: { id, isBlocked: blocked, revokedSessions },
+    });
+  }
+);
+
+/**
+ * PATCH /api/users/:id/role - change a user's role. Admins cannot change
+ * their own role, which also prevents accidentally locking every admin out.
+ * The role is read from MongoDB on every authenticated request, so it applies
+ * immediately; blocked users are still stopped by verifyJWT.
+ */
+app.patch(
+  "/api/users/:id/role",
+  verifyJWT,
+  requireRole("admin"),
+  async (req, res) => {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ message: "Invalid user id", code: "INVALID_ID" });
+    }
+
+    const parsed = userRoleSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: parsed.error.issues[0]?.message ?? "Invalid role",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    if (id === req.user.id) {
+      return res.status(409).json({
+        message: "You cannot change your own role",
+        code: "CANNOT_CHANGE_OWN_ROLE",
+      });
+    }
+
+    const targetId = new ObjectId(id);
+
+    const result = await userCollection.updateOne(
+      { _id: targetId },
+      { $set: { role: parsed.data.role, updatedAt: new Date() } }
+    );
+
+    if (result.matchedCount === 0) {
+      return res
+        .status(404)
+        .json({ message: "User not found", code: "NOT_FOUND" });
+    }
+
+    res.json({
+      message: "Role updated",
+      user: { id, role: parsed.data.role },
     });
   }
 );
