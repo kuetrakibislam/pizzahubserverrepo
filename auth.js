@@ -51,6 +51,15 @@ export const auth = betterAuth({
   baseURL: authBaseUrl,
   secret: authSecret,
   trustedOrigins,
+
+  advanced: {
+    defaultCookieAttributes: {
+      sameSite: "none",
+      secure: true,
+      httpOnly: true,
+    },
+  },
+  
   emailAndPassword: {
     enabled: true,
     minPasswordLength: 6,
