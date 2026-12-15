@@ -1,11 +1,19 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import { MongoClient, ObjectId } from "mongodb";
+import { ObjectId } from "mongodb";
 import { z } from "zod";
+import { toNodeHandler } from "better-auth/node";
 
+import { auth, authBaseUrl } from "./auth.js";
+import { ensureIndexes, getDatabase } from "./db.js";
 import { createVerifyJWT } from "./middlewares/verifyJWT.js";
 import { requireRole } from "./middlewares/requireRole.js";
+import { registerAdminRoutes } from "./routes/admin.js";
+import { registerPaymentRoutes } from "./routes/payments.js";
+import { registerProductRoutes } from "./routes/products.js";
+import { registerProfileRoutes } from "./routes/profile.js";
+import { registerUploadRoutes } from "./routes/upload.js";
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -17,16 +25,6 @@ const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
 
 // Configure CORS. The Authorization header must be allowed so the client can
 // send the Better Auth JWT.
-app.use((req, res, next) => {
-  console.log("================================");
-  console.log("Method:", req.method);
-  console.log("URL:", req.url);
-  console.log("Origin:", req.headers.origin);
-  console.log("================================");
-
-  next();
-});
-
 app.use(cors({
   origin: allowedOrigins,
   credentials: true,
@@ -34,31 +32,19 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization"],
 }));
 
-app.use(express.json());
+// Better Auth owns /api/auth/* on this Express server and needs the raw body,
+// so it is mounted BEFORE express.json(). No Next.js API route is involved.
+app.all(/^\/api\/auth(?:\/.*)?$/, (req, res) => toNodeHandler(auth)(req, res));
 
-const client = new MongoClient(process.env.MONGODB_URI);
+app.use(express.json({ limit: "1mb" }));
 
-export async function connectToMongoDB() {
-  try {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
-    return client;
-  } catch (err) {
-    console.dir(err);
-  }
-}
+const db = await getDatabase();
+await ensureIndexes(db);
 
-const connectedClient = await connectToMongoDB();
-const db = connectedClient.db("pizzahubdb");
 const menuitemCollection = db.collection("menuitems");
 const orderCollection = db.collection("orders");
 const userCollection = db.collection("user");
 const sessionCollection = db.collection("session");
-
-const authBaseUrl = (process.env.BETTER_AUTH_URL || "http://localhost:3000").replace(
-  /\/$/,
-  ""
-);
 
 const verifyJWT = createVerifyJWT({
   db,
@@ -67,6 +53,12 @@ const verifyJWT = createVerifyJWT({
   issuer: process.env.BETTER_AUTH_ISSUER || authBaseUrl,
   audience: process.env.BETTER_AUTH_AUDIENCE || authBaseUrl,
 });
+
+registerProductRoutes(app, { db });
+registerPaymentRoutes(app, { db, verifyJWT, requireRole });
+registerUploadRoutes(app);
+registerProfileRoutes(app, { db, verifyJWT });
+registerAdminRoutes(app, { db, verifyJWT, requireRole });
 
 // Home route
 app.get("/", (req, res) => {
@@ -125,6 +117,16 @@ app.post(
 
     const data = parsed.data;
 
+    // Creating products is a Vendor Premium feature. Premium is read from the
+    // MongoDB user document by verifyJWT, never trusted from the client.
+    if (req.user.role === "vendor" && req.user.premium !== true) {
+      return res.status(403).json({
+        message:
+          "Vendor Premium is required to add products. Upgrade once to unlock unlimited product creation.",
+        code: "PREMIUM_REQUIRED",
+      });
+    }
+
     if (data.originalPrice != null && data.originalPrice <= data.price) {
       return res.status(400).json({
         message: "Original price must be higher than the price",
@@ -132,6 +134,7 @@ app.post(
       });
     }
 
+    const now = new Date();
     const menuItem = {
       name: data.name,
       category: data.category,
@@ -147,10 +150,13 @@ app.post(
       // Ownership comes from the verified token, never from the request body.
       vendorId:
         req.user.role === "vendor" ? new ObjectId(req.user.id) : null,
+      vendorName: req.user.businessName || req.user.name || null,
+      vendorEmail: req.user.email || null,
       // Vendor submissions wait for an admin decision; admin-created items go
       // live immediately.
       status: req.user.role === "vendor" ? "pending" : "approved",
-      createdAt: new Date(),
+      createdAt: now,
+      updatedAt: now,
     };
 
     const result = await menuitemCollection.insertOne(menuItem);
@@ -262,7 +268,10 @@ app.get("/menuitems/:id", async (req, res) => {
 
   const result = await menuitemCollection.findOne({ _id: new ObjectId(id) });
 
-  if (!result) {
+  // Pending or rejected products must never be publicly visible. Vendors use
+  // /menuitems/:id/edit and admins use /api/menuitems for those.
+  const publicStatus = String(result?.status ?? "approved").toLowerCase();
+  if (!result || (publicStatus && publicStatus !== "approved")) {
     return res
       .status(404)
       .json({ message: "Menu item not found", code: "NOT_FOUND" });
@@ -442,7 +451,16 @@ app.put(
           tags: data.tags,
           // A vendor saving a legacy ownerless item claims ownership of it.
           ...(req.user.role === "vendor" && !item.vendorId
-            ? { vendorId: new ObjectId(req.user.id) }
+            ? {
+                vendorId: new ObjectId(req.user.id),
+                vendorName: req.user.businessName || req.user.name || null,
+                vendorEmail: req.user.email || null,
+              }
+            : {}),
+          // A vendor's edit sends the product back for admin approval; admin
+          // edits never change the approval decision.
+          ...(req.user.role === "vendor"
+            ? { status: "pending", reviewedAt: null, reviewedBy: null }
             : {}),
           updatedAt: new Date(),
         },
@@ -786,10 +804,24 @@ app.get("/api/me", verifyJWT, (req, res) => {
 });
 
 const orderBodySchema = z.object({
-  itemId: z.string().regex(/^[a-f\d]{24}$/i, "Invalid menu item id"),
+  itemId: z
+    .string()
+    .regex(/^[a-f\d]{24}$/i, "Invalid menu item id")
+    .optional(),
+  productId: z
+    .string()
+    .regex(/^[a-f\d]{24}$/i, "Invalid product id")
+    .optional(),
+  quantity: z.coerce
+    .number()
+    .int("Quantity must be a whole number")
+    .min(1, "Quantity must be at least 1")
+    .max(50, "Quantity cannot be more than 50")
+    .optional(),
   deliveryDate: z
     .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/, "Delivery date must be YYYY-MM-DD"),
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Delivery date must be YYYY-MM-DD")
+    .optional(),
   deliveryAddress: z
     .string()
     .trim()
@@ -839,7 +871,25 @@ app.post(
       });
     }
 
-    const { itemId, deliveryDate, deliveryAddress, message } = parsed.data;
+    const itemIdRaw = parsed.data.itemId ?? parsed.data.productId;
+    const quantity = parsed.data.quantity ?? 1;
+    const deliveryAddress = parsed.data.deliveryAddress;
+    const message = parsed.data.message;
+    const deliveryDate = parsed.data.deliveryDate ?? "";
+
+    if (!itemIdRaw) {
+      return res.status(400).json({
+        message: "A product is required to place an order",
+        code: "PRODUCT_REQUIRED",
+      });
+    }
+
+    if (!deliveryDate) {
+      return res.status(400).json({
+        message: "A delivery date is required",
+        code: "INVALID_DELIVERY_DATE",
+      });
+    }
 
     if (!isTodayOrLater(deliveryDate)) {
       return res.status(400).json({
@@ -849,7 +899,7 @@ app.post(
     }
 
     const item = await menuitemCollection.findOne({
-      _id: new ObjectId(itemId),
+      _id: new ObjectId(itemIdRaw),
     });
 
     if (!item) {
@@ -880,7 +930,7 @@ app.post(
     }
 
     const duplicate = await orderCollection.findOne({
-      itemId: new ObjectId(itemId),
+      itemId: new ObjectId(itemIdRaw),
       customerId: new ObjectId(req.user.id),
       deliveryDate,
       status: { $in: ACTIVE_ORDER_STATUSES },
@@ -894,15 +944,28 @@ app.post(
       });
     }
 
+    // Money is always computed on the server from the database price. The
+    // client only sends a quantity and the product id.
+    const unitPrice = Number(item.price) || 0;
+    const totalAmount = Math.round(unitPrice * quantity * 100) / 100;
+
     const order = {
-      itemId: new ObjectId(itemId),
+      itemId: new ObjectId(itemIdRaw),
+      productId: new ObjectId(itemIdRaw),
       vendorId: item.vendorId ?? null,
       customerId: new ObjectId(req.user.id),
+      // Immutable snapshots so history survives later product edits/deletes.
+      productName: item.name ?? null,
+      productImage: item.imageUrl ?? null,
+      unitPrice,
+      quantity,
+      totalAmount,
       deliveryDate,
       deliveryAddress,
       message: message ?? "",
       status: "pending",
       createdAt: new Date(),
+      updatedAt: new Date(),
     };
 
     const result = await orderCollection.insertOne(order);
@@ -911,9 +974,14 @@ app.post(
       message: "Order placed successfully",
       order: {
         id: String(result.insertedId),
-        itemId,
-        deliveryDate,
-        deliveryAddress,
+        itemId: itemIdRaw,
+        productName: order.productName,
+        productImage: order.productImage,
+        unitPrice: order.unitPrice,
+        quantity: order.quantity,
+        totalAmount: order.totalAmount,
+        deliveryDate: order.deliveryDate,
+        deliveryAddress: order.deliveryAddress,
         message: order.message,
         status: order.status,
         createdAt: order.createdAt,
@@ -927,8 +995,8 @@ app.post(
 // ---------------------------------------------------------------------------
 
 const orderDecisionSchema = z.object({
-  status: z.enum(["accepted", "rejected"], {
-    message: "Status must be accepted or rejected",
+  status: z.enum(["accepted", "cancelled", "rejected", "completed"], {
+    message: "Status must be accepted, cancelled or completed",
   }),
 });
 
@@ -947,6 +1015,8 @@ function canManageOrder(user, order, item) {
 /**
  * GET /api/orders/vendor - the signed-in vendor's orders with the customer
  * and dish attached. Pending orders come first so the queue is actionable.
+ * Snapshot fields (productName, unitPrice, quantity) are preferred so history
+ * survives product edits/deletes; older orders fall back to the joined item.
  */
 app.get(
   "/api/orders/vendor",
@@ -1018,15 +1088,47 @@ app.get(
             _id: 0,
             id: { $toString: "$_id" },
             itemId: { $toString: "$itemId" },
-            itemName: { $ifNull: ["$item.name", null] },
-            customerName: { $ifNull: ["$customer.name", null] },
-            customerEmail: { $ifNull: ["$customer.email", null] },
+            productName: {
+              $ifNull: ["$productName", { $ifNull: ["$item.name", null] }],
+            },
+            itemName: {
+              $ifNull: ["$productName", { $ifNull: ["$item.name", null] }],
+            },
+            productImage: {
+              $ifNull: ["$productImage", { $ifNull: ["$item.imageUrl", null] }],
+            },
+            unitPrice: {
+              $ifNull: ["$unitPrice", { $ifNull: ["$item.price", null] }],
+            },
+            quantity: { $ifNull: ["$quantity", 1] },
+            totalAmount: {
+              $ifNull: [
+                "$totalAmount",
+                {
+                  $multiply: [
+                    { $ifNull: ["$quantity", 1] },
+                    { $ifNull: ["$item.price", 0] },
+                  ],
+                },
+              ],
+            },
+            customerName: {
+              $ifNull: ["$customerName", { $ifNull: ["$customer.name", null] }],
+            },
+            customerEmail: {
+              $ifNull: [
+                "$customerEmail",
+                { $ifNull: ["$customer.email", null] },
+              ],
+            },
             deliveryDate: { $ifNull: ["$deliveryDate", null] },
             deliveryAddress: { $ifNull: ["$deliveryAddress", null] },
             message: { $ifNull: ["$message", null] },
             status: { $ifNull: ["$status", "pending"] },
             createdAt: 1,
             decidedAt: 1,
+            completedAt: 1,
+            cancelledAt: 1,
           },
         },
       ])
@@ -1037,8 +1139,11 @@ app.get(
 );
 
 /**
- * PATCH /api/orders/:id/status - accept or reject a pending order.
- * Only the owning vendor may decide, and only while it is still pending.
+ * PATCH /api/orders/:id/status - move an order through the vendor workflow:
+ * pending -> accepted | cancelled, accepted -> completed. Terminal states
+ * (completed/cancelled) can never be changed again. Only the owning vendor
+ * may decide, and the atomic filter below stops stale tabs from overwriting
+ * a decision.
  */
 app.patch(
   "/api/orders/:id/status",
@@ -1081,42 +1186,81 @@ app.patch(
       });
     }
 
-    const decidedAt = new Date();
+    const nextStatus = parsed.data.status;
+    const currentStatus = String(order.status ?? "pending").toLowerCase();
 
-    // The filter makes the pending -> decided transition atomic, so a second
-    // click or a stale tab cannot overwrite an order another tab decided.
-    const result = await orderCollection.updateOne(
-      {
-        _id: order._id,
-        $or: [
-          { status: "pending" },
-          { status: { $exists: false } },
-          { status: null },
-        ],
-      },
-      {
-        $set: {
-          status: parsed.data.status,
-          decidedAt,
-          decidedBy: new ObjectId(req.user.id),
-          updatedAt: decidedAt,
-        },
-      }
-    );
+    // Enforce the state machine server-side, not just in the UI.
+    if (nextStatus === "completed" && currentStatus !== "accepted") {
+      return res.status(409).json({
+        message: "Only accepted orders can be marked as completed",
+        code: "INVALID_STATUS_TRANSITION",
+      });
+    }
 
-    if (result.matchedCount === 0) {
+    if (
+      nextStatus !== "completed" &&
+      !["pending", ""].includes(currentStatus)
+    ) {
       return res.status(409).json({
         message: "This order is no longer pending",
         code: "ORDER_ALREADY_DECIDED",
       });
     }
 
+    const decidedAt = new Date();
+    const changes = {
+      status: nextStatus,
+      decidedAt,
+      decidedBy: new ObjectId(req.user.id),
+      updatedAt: decidedAt,
+    };
+
+    if (nextStatus === "completed") {
+      changes.completedAt = decidedAt;
+    }
+
+    if (nextStatus === "cancelled" || nextStatus === "rejected") {
+      changes.cancelledAt = decidedAt;
+    }
+
+    // The filter makes the transition atomic, so a second click or a stale
+    // tab cannot overwrite an order another tab decided.
+    const result = await orderCollection.updateOne(
+      {
+        _id: order._id,
+        $or:
+          nextStatus === "completed"
+            ? [{ status: "accepted" }]
+            : [
+                { status: "pending" },
+                { status: { $exists: false } },
+                { status: null },
+              ],
+      },
+      { $set: changes }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(409).json({
+        message: "This order has already been decided",
+        code: "ORDER_ALREADY_DECIDED",
+      });
+    }
+
     res.json({
       message:
-        parsed.data.status === "accepted"
+        nextStatus === "accepted"
           ? "Order accepted"
-          : "Order rejected",
-      order: { id, status: parsed.data.status, decidedAt },
+          : nextStatus === "completed"
+            ? "Order completed"
+            : "Order cancelled",
+      order: {
+        id,
+        status: nextStatus,
+        decidedAt,
+        completedAt: changes.completedAt ?? null,
+        cancelledAt: changes.cancelledAt ?? null,
+      },
     });
   }
 );
@@ -1180,10 +1324,44 @@ app.get(
             _id: 0,
             id: { $toString: "$_id" },
             itemId: { $toString: "$itemId" },
-            itemName: { $ifNull: ["$item.name", null] },
+            productName: {
+              $ifNull: ["$productName", { $ifNull: ["$item.name", null] }],
+            },
+            itemName: {
+              $ifNull: ["$productName", { $ifNull: ["$item.name", null] }],
+            },
             itemCategory: { $ifNull: ["$item.category", "Menu"] },
-            itemImageUrl: { $ifNull: ["$item.imageUrl", null] },
-            itemPrice: { $ifNull: ["$item.price", null] },
+            productImage: {
+              $ifNull: ["$productImage", { $ifNull: ["$item.imageUrl", null] }],
+            },
+            itemImageUrl: {
+              $ifNull: ["$productImage", { $ifNull: ["$item.imageUrl", null] }],
+            },
+            unitPrice: {
+              $ifNull: ["$unitPrice", { $ifNull: ["$item.price", null] }],
+            },
+            itemPrice: {
+              $ifNull: ["$unitPrice", { $ifNull: ["$item.price", null] }],
+            },
+            quantity: { $ifNull: ["$quantity", 1] },
+            totalAmount: {
+              $ifNull: [
+                "$totalAmount",
+                {
+                  $multiply: [
+                    { $ifNull: ["$quantity", 1] },
+                    { $ifNull: ["$item.price", 0] },
+                  ],
+                },
+              ],
+            },
+            vendorId: {
+              $cond: [
+                { $ifNull: ["$vendorId", false] },
+                { $toString: "$vendorId" },
+                null,
+              ],
+            },
             vendorName: {
               $ifNull: ["$vendor.businessName", "$vendor.name"],
             },
@@ -1193,6 +1371,7 @@ app.get(
             status: { $ifNull: ["$status", "pending"] },
             createdAt: 1,
             decidedAt: 1,
+            completedAt: 1,
             cancelledAt: 1,
           },
         },

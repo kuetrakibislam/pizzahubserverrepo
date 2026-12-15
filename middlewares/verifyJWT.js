@@ -64,13 +64,15 @@ export function createVerifyJWT({ db, jwksUrl, issuer, audience }) {
       id: String(user._id),
       name: user.name ?? null,
       email: user.email ?? null,
+      image: user.image ?? null,
       role:
         user.role === "vendor" || user.role === "admin"
           ? user.role
           : "customer",
+      // Premium, role and block state always come from MongoDB, never from
+      // the token or the request body.
+      premium: user.premium === true,
       businessName: user.businessName ?? null,
-      subscriptionPlan: user.subscriptionPlan ?? "free",
-      subscriptionExpiresAt: user.subscriptionExpiresAt ?? null,
     };
 
     next();
