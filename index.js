@@ -1682,4 +1682,5 @@ app.listen(port, () => {
 });
 
 
-export default app;
+console.log("CLIENT_URL:", process.env.CLIENT_URL);
+console.log("Allowed Origins:", allowedOrigins);
